@@ -1,6 +1,6 @@
 # Chatbot Agent
 
-A Python-first freshman help desk built with Streamlit. It searches school-approved information locally, handles simple greetings, and can email unanswered questions directly to staff. It uses no paid AI API.
+A Python-first freshman help desk built with Streamlit. It searches school-approved information locally, falls back to a free AI API (Google Gemini or Groq) for general freshman questions not captured in the handbook, and forwards unanswered questions to staff via email.
 
 ## Run locally
 
@@ -8,12 +8,15 @@ A Python-first freshman help desk built with Streamlit. It searches school-appro
 2. Create a virtual environment: `py -m venv .venv`.
 3. Activate it: `.\\.venv\\Scripts\\Activate.ps1`.
 4. Install dependencies: `python -m pip install -r requirements.txt`.
-5. Copy `.env.example` to `.env.local` and configure a staff inbox and an approved sender account's SMTP settings.
-6. Start the app: `streamlit run app.py`.
-7. Open the local URL shown by Streamlit, usually `http://localhost:8501`.
+5. Copy `.env.example` to `.env.local` (or configure Streamlit Secrets in `.streamlit/secrets.toml` / Streamlit Cloud).
+6. Add a free `GEMINI_API_KEY` from [Google AI Studio](https://aistudio.google.com/apikey) (or `GROQ_API_KEY` from [Groq Console](https://console.groq.com/keys)).
+7. Configure SMTP settings (`STAFF_EMAIL`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`).
+   - **Important for Gmail**: Gmail blocks normal account passwords for SMTP. Turn on 2-Step Verification on your Google account, generate a 16-character **App Password**, and use that as `SMTP_PASSWORD`.
+8. Start the app: `streamlit run app.py`.
 
-Fill in `school_info.md` with facts verified by school staff. The assistant must not invent school-specific rules, course offerings, or HOD names; if a fact is missing, it will tell the student and offer a staff follow-up form.
+## How answering works
 
-The follow-up form asks the student for consent, saves a local backup to `data/handoff_requests.csv`, and sends the question to `STAFF_EMAIL` using SMTP. The 48-hour review message is shown only after the SMTP server accepts the message. Students do not need mail-server credentials. Use a dedicated, school-approved sender account and its app password; never use a personal account password. For public deployment, move SMTP values into the host's secret manager and add the school's privacy notice and retention policy. Local delivery only reaches staff while the app machine has network access.
-
-This version is an extractive local search assistant, not a generative large language model. It returns matching approved handbook text and directs unmatched questions to staff. A future free-tier model could write more conversational answers, but would still depend on provider availability, limits, and terms.
+1. **Greetings**: Handled instantly locally.
+2. **Verified handbook (`school_info.md`)**: Searched locally first for exact school facts.
+3. **Free AI fallback**: If no handbook entry matches, the question is sent to Gemini (or Groq) with `school_info.md` as context so it can answer general freshman questions without inventing school-specific facts.
+4. **Automatic staff handoff**: If neither the handbook nor the AI can answer, the question is saved to `data/handoff_requests.csv` and automatically emailed to `STAFF_EMAIL` (when SMTP is configured). Students can also add their reply email in the sidebar.

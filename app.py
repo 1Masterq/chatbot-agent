@@ -1,8 +1,11 @@
 import csv
+import json
 import os
 import re
 import smtplib
 import ssl
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
@@ -13,11 +16,27 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parent
 SCHOOL_INFO_PATH = ROOT / "school_info.md"
 HANDOFF_PATH = ROOT / "data" / "handoff_requests.csv"
+DEFAULT_STAFF_EMAIL = "ohagwuijato@gmail.com"
+UNANSWERED_PREFIX = "[UNANSWERED]"
 
 load_dotenv(ROOT / ".env.local")
 load_dotenv(ROOT / ".env", override=False)
 
 st.set_page_config(page_title="Freshman help desk", page_icon=":material/school:", layout="centered")
+
+
+def get_config(key: str, default: str = "") -> str:
+    env_val = os.getenv(key)
+    if env_val is not None and env_val.strip():
+        return env_val.strip()
+    try:
+        if key in st.secrets:
+            secret_val = str(st.secrets[key]).strip()
+            if secret_val:
+                return secret_val
+    except Exception:
+        pass
+    return default
 
 STOP_WORDS = {
     "a", "about", "am", "an", "and", "are", "can", "do", "does", "for", "how", "i",
@@ -141,7 +160,8 @@ def search_school_info(question: str) -> str | None:
             if score > 0 and (best_result is None or score > best_result[0]):
                 best_result = (score, clean_value)
 
-    if not best_result:
+    min_score = 4 if len(query_terms) >= 2 else 1
+    if not best_result or best_result[0] < min_score:
         return None
     answer = best_result[1]
     if re.fullmatch(r"https?://\S+", answer):
@@ -156,15 +176,117 @@ def greeting_reply(message: str) -> str | None:
     return None
 
 
-def ask_agent(messages: list[dict[str, str]]) -> str:
+def _build_ai_system_prompt() -> str:
+    try:
+        handbook = SCHOOL_INFO_PATH.read_text(encoding="utf-8").strip()
+    except OSError:
+        handbook = ""
+
+    return (
+        "You are a helpful, friendly freshman help-desk assistant for Federal University Wukari (FUW).\n"
+        "Use the approved school information below when answering FUW-specific questions.\n"
+        "You may also answer general university/freshman life, study, or academic questions that are not specific to FUW internal records.\n"
+        f"HOWEVER, if the student asks for a specific FUW policy, fee, date, deadline, person, office, or internal fact that is NOT in the approved school information and you cannot answer reliably, start your response with {UNANSWERED_PREFIX} followed by a short, polite explanation.\n"
+        "Never invent FUW-specific rules, fees, dates, or staff names.\n\n"
+        f"Approved school information:\n{handbook}"
+    )
+
+
+def _call_gemini(question: str, system_prompt: str) -> str | None:
+    api_key = get_config("GEMINI_API_KEY")
+    if not api_key:
+        return None
+    model = get_config("GEMINI_MODEL", "gemini-2.5-flash")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    payload = {
+        "system_instruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"role": "user", "parts": [{"text": question}]}],
+        "generationConfig": {"temperature": 0.3, "maxOutputTokens": 500},
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        candidates = data.get("candidates") or []
+        if not candidates:
+            return None
+        parts = candidates[0].get("content", {}).get("parts") or []
+        text = "".join(part.get("text", "") for part in parts).strip()
+        return text or None
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError):
+        return None
+
+
+def _call_groq(question: str, system_prompt: str) -> str | None:
+    api_key = get_config("GROQ_API_KEY")
+    if not api_key:
+        return None
+    model = get_config("GROQ_MODEL", "llama-3.1-8b-instant")
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": question},
+        ],
+        "temperature": 0.3,
+        "max_tokens": 500,
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        choices = data.get("choices") or []
+        if not choices:
+            return None
+        text = (choices[0].get("message", {}).get("content") or "").strip()
+        return text or None
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError):
+        return None
+
+
+def ask_free_ai(question: str) -> tuple[bool, str | None]:
+    """Return (answered, text). answered=False means escalate to staff email."""
+    system_prompt = _build_ai_system_prompt()
+    reply = _call_gemini(question, system_prompt) or _call_groq(question, system_prompt)
+    if not reply:
+        return False, None
+    if reply.startswith(UNANSWERED_PREFIX):
+        cleaned = reply[len(UNANSWERED_PREFIX):].strip()
+        return False, cleaned or None
+    return True, reply
+
+
+def ask_agent(messages: list[dict[str, str]]) -> tuple[str, bool]:
+    """Return (response_text, needs_staff_handoff)."""
     latest_user_message = next((message["content"] for message in reversed(messages) if message["role"] == "user"), "")
     local_greeting = greeting_reply(latest_user_message)
     if local_greeting:
-        return local_greeting
+        return local_greeting, False
+
     answer = search_school_info(latest_user_message)
     if answer:
-        return answer
-    return "I couldn't find a verified answer in the school information yet. I'll prepare this question for staff follow-up."
+        return answer, False
+
+    ai_answered, ai_reply = ask_free_ai(latest_user_message)
+    if ai_answered and ai_reply:
+        return ai_reply, False
+
+    fallback_note = ai_reply or "I couldn't find a verified answer for that in the school handbook."
+    return fallback_note, True
 
 
 def save_handoff(email: str, question: str) -> bool:
@@ -191,16 +313,16 @@ def is_valid_email(email: str) -> bool:
 
 
 def email_staff(email: str, question: str) -> str:
-    staff_email = os.getenv("STAFF_EMAIL", "").strip()
-    smtp_host = os.getenv("SMTP_HOST", "").strip()
-    smtp_username = os.getenv("SMTP_USERNAME", "").strip()
-    smtp_password = os.getenv("SMTP_PASSWORD", "")
+    staff_email = get_config("STAFF_EMAIL", DEFAULT_STAFF_EMAIL)
+    smtp_host = get_config("SMTP_HOST")
+    smtp_username = get_config("SMTP_USERNAME")
+    smtp_password = get_config("SMTP_PASSWORD")
     if not all((staff_email, smtp_host, smtp_username, smtp_password)):
         return "not_configured"
 
     message = EmailMessage()
     message["Subject"] = "Freshman help-desk question"
-    message["From"] = os.getenv("SMTP_FROM", "").strip() or smtp_username
+    message["From"] = get_config("SMTP_FROM") or smtp_username
     message["To"] = staff_email
     if email.strip():
         message["Reply-To"] = email.strip()
@@ -211,7 +333,7 @@ def email_staff(email: str, question: str) -> str:
     )
 
     try:
-        port = int(os.getenv("SMTP_PORT", "587"))
+        port = int(get_config("SMTP_PORT", "587"))
         ssl_context = ssl.create_default_context()
         if port == 465:
             with smtplib.SMTP_SSL(smtp_host, port, context=ssl_context, timeout=20) as server:
@@ -231,7 +353,10 @@ st.title("Freshman help desk")
 st.write("Welcome to campus. Search verified school information about rules, courses, departments, HODs, and settling in.")
 
 with st.expander("What I can help with"):
-    st.write("I search the school's approved information on this computer. I don't use a paid AI API or make up school facts. If I can't find an answer, you can email staff.")
+    st.write(
+        "I check the school's approved handbook first, use a free AI assistant for general questions not in the handbook, "
+        "and forward unanswered questions to staff (Call: 08109079840 | WhatsApp: +234 813 015 7798 | Email: ohagwuijato@gmail.com)."
+    )
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -250,12 +375,28 @@ if prompt:
     with st.chat_message("assistant"):
         if greeting_reply(prompt) is None:
             with st.spinner("Checking..."):
-                answer = ask_agent(st.session_state.messages)
+                answer, needs_handoff = ask_agent(st.session_state.messages)
         else:
-            answer = ask_agent(st.session_state.messages)
-        if answer.startswith("I couldn't find a verified answer"):
+            answer, needs_handoff = ask_agent(st.session_state.messages)
+
+        if needs_handoff:
             st.session_state.pending_question = prompt
             st.session_state.form_version += 1
+            saved = save_handoff("", prompt)
+            delivery = email_staff("", prompt)
+            if delivery == "sent":
+                answer = (
+                    f"{answer}\n\n"
+                    f"I've automatically forwarded your question to staff ({get_config('STAFF_EMAIL', DEFAULT_STAFF_EMAIL)}). "
+                    "You can also add your email in the sidebar for a direct reply, or contact **08109079840** (Call) / **+234 813 015 7798** (WhatsApp)."
+                )
+            else:
+                status_note = "saved it locally for staff review" if saved else "prepared it in the sidebar"
+                answer = (
+                    f"{answer}\n\n"
+                    f"I've {status_note}. You can send it with your email from the sidebar, or reach staff directly via "
+                    f"**08109079840** (Call), **+234 813 015 7798** (WhatsApp), or **{get_config('STAFF_EMAIL', DEFAULT_STAFF_EMAIL)}**."
+                )
         st.write(answer)
     st.session_state.messages.append({"role": "assistant", "content": answer})
 

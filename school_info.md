@@ -39,8 +39,8 @@ Replace every bracketed placeholder with information confirmed by the school. Re
 
 ## Human follow-up
 - Office/team responsible for unanswered freshman questions: [Idoma Reinhard]
-- Official contact channel: [+2348130157798(WHATSAPP)]
-- Expected response time: [1 sec]
+- Official contact channel: [Call: 08109079840 | WhatsApp: +234 813 015 7798 | Email: ohagwuijato@gmail.com]
+- Expected response time: [Within 48 hours]
 
 ## Source and review
 - Source documents/URLs: [add]
