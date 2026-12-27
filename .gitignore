@@ -10,3 +10,7 @@ __pycache__/
 # local OS files
 .DS_Store
 Thumbs.db
+
+# local handoff submissions
+data/
+
